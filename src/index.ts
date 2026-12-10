@@ -109,7 +109,167 @@ export class MyMCP extends McpAgent {
         return { content: [{ type: "text", text: JSON.stringify(data) }] };
       },
     );
+
+    this.server.tool(
+      "getActivityIntervals",
+      {
+        activityId: z.string().describe("Activity id from getRecentActivities, e.g. i220933162"),
+      },
+      async ({ activityId }) => {
+        const id = encodeURIComponent(activityId);
+        const [activity, data] = await Promise.all([this.icu(`/activity/${id}`), this.icu(`/activity/${id}/intervals`)]);
+        const isRun = /Run$/.test(String(activity?.type ?? ""));
+        const intervals = Array.isArray(data?.icu_intervals) ? data.icu_intervals : [];
+        const compact = intervals.map((iv: any, i: number) => ({
+          n: i + 1,
+          label: iv.label ?? null,
+          type: iv.type ?? null,
+          start_s: iv.start_time ?? null,
+          end_s: iv.end_time ?? null,
+          moving_s: iv.moving_time ?? null,
+          distance_m: round(iv.distance, 0),
+          pace_min_km: paceText(iv.average_speed),
+          gap_min_km: paceText(iv.gap),
+          hr_avg: round(iv.average_heartrate, 0),
+          hr_max: round(iv.max_heartrate, 0),
+          cadence_spm: iv.average_cadence == null ? null : round(isRun ? iv.average_cadence * 2 : iv.average_cadence, 0),
+          stride_m: round(iv.average_stride, 2),
+          elevation_gain_m: round(iv.total_elevation_gain, 0),
+          decoupling_pct: round(iv.decoupling, 1),
+        }));
+        const result = {
+          activity: {
+            id: activity?.id ?? activityId,
+            name: activity?.name ?? null,
+            type: activity?.type ?? null,
+            start: activity?.start_date_local ?? null,
+            lap_count: activity?.icu_lap_count ?? null,
+          },
+          cadence_note: isRun ? "cadence_spm = steps per minute (both feet)" : "cadence as recorded",
+          intervals: compact,
+        };
+        return { content: [{ type: "text", text: JSON.stringify(result) }] };
+      },
+    );
+
+    this.server.tool(
+      "getActivitySplits",
+      {
+        activityId: z.string().describe("Activity id from getRecentActivities, e.g. i220933162"),
+        splitSeconds: z.number().optional().describe("Length of each split in seconds, default 300"),
+        minSpeed: z
+          .number()
+          .optional()
+          .describe("Only count samples faster than this speed in m/s, e.g. 1.9 to leave out walking. Default 0 (all samples)"),
+      },
+      async ({ activityId, splitSeconds = 300, minSpeed = 0 }) => {
+        const id = encodeURIComponent(activityId);
+        const types = "time,heartrate,cadence,distance,velocity_smooth,altitude";
+        const [activity, streams] = await Promise.all([
+          this.icu(`/activity/${id}`),
+          this.icu(`/activity/${id}/streams?types=${types}`),
+        ]);
+        const isRun = /Run$/.test(String(activity?.type ?? ""));
+        const byType: Record<string, number[]> = {};
+        for (const s of Array.isArray(streams) ? streams : []) {
+          if (s && typeof s.type === "string" && Array.isArray(s.data)) byType[s.type] = s.data;
+        }
+        const result = {
+          activity: {
+            id: activity?.id ?? activityId,
+            name: activity?.name ?? null,
+            type: activity?.type ?? null,
+            start: activity?.start_date_local ?? null,
+          },
+          split_seconds: splitSeconds,
+          min_speed_m_s: minSpeed,
+          cadence_note: isRun ? "cadence_spm = steps per minute (both feet)" : "cadence as recorded",
+          ...summarizeStreams(byType, Math.max(30, splitSeconds), minSpeed, isRun),
+        };
+        return { content: [{ type: "text", text: JSON.stringify(result) }] };
+      },
+    );
   }
+}
+
+function round(v: unknown, digits: number) {
+  if (v == null || v === "" || !isFinite(Number(v))) return null;
+  const f = 10 ** digits;
+  return Math.round(Number(v) * f) / f;
+}
+
+function paceText(speed: unknown) {
+  const v = Number(speed);
+  if (!isFinite(v) || v <= 0) return null;
+  const secs = Math.round(1000 / v);
+  return `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`;
+}
+
+function mean(values: number[]) {
+  const ok = values.filter((v) => v != null && isFinite(v));
+  return ok.length ? ok.reduce((a, b) => a + b, 0) / ok.length : null;
+}
+
+function summarizeStreams(byType: Record<string, number[]>, splitSeconds: number, minSpeed: number, isRun: boolean) {
+  const time = byType.time ?? [];
+  const hr = byType.heartrate ?? [];
+  const cad = byType.cadence ?? [];
+  const dist = byType.distance ?? [];
+  const vel = byType.velocity_smooth ?? [];
+  const alt = byType.altitude ?? [];
+  const n = time.length;
+  const cadFactor = isRun ? 2 : 1;
+
+  type Bucket = { from: number; to: number; idx: number[] };
+  const buckets: Bucket[] = [];
+  for (let i = 0; i < n; i++) {
+    const t = time[i];
+    const k = Math.floor(t / splitSeconds);
+    if (!buckets[k]) buckets[k] = { from: k * splitSeconds, to: (k + 1) * splitSeconds, idx: [] };
+    buckets[k].idx.push(i);
+  }
+
+  const summarize = (idx: number[]) => {
+    const kept = minSpeed > 0 ? idx.filter((i) => (vel[i] ?? 0) >= minSpeed) : idx;
+    if (!kept.length) return null;
+    // time and distance counted only over kept samples (sum of step deltas)
+    let secs = 0;
+    let meters = 0;
+    for (const i of kept) {
+      if (i === 0) continue;
+      const dt = time[i] - time[i - 1];
+      if (dt > 0 && dt <= 10) {
+        secs += dt;
+        if (dist.length) meters += Math.max(0, (dist[i] ?? 0) - (dist[i - 1] ?? 0));
+      }
+    }
+    const speed = secs > 0 && meters > 0 ? meters / secs : mean(kept.map((i) => vel[i]));
+    const hrAvg = mean(kept.map((i) => hr[i]).filter((v) => v > 0));
+    const cadAvg = mean(kept.map((i) => cad[i]).filter((v) => v > 0));
+    const altVals = kept.map((i) => alt[i]).filter((v) => v != null && isFinite(v));
+    return {
+      seconds: Math.round(secs),
+      distance_m: Math.round(meters),
+      pace_min_km: paceText(speed),
+      hr_avg: round(hrAvg, 0),
+      hr_max: hr.length ? round(Math.max(...kept.map((i) => hr[i] ?? 0)), 0) : null,
+      cadence_spm: cadAvg == null ? null : round(cadAvg * cadFactor, 0),
+      altitude_change_m: altVals.length ? round(altVals[altVals.length - 1] - altVals[0], 0) : null,
+    };
+  };
+
+  const splits = buckets
+    .filter(Boolean)
+    .map((b) => ({ from_s: b.from, to_s: b.to, ...(summarize(b.idx) ?? { seconds: 0 }) }))
+    .filter((s) => (s as any).seconds > 0);
+
+  const all = summarize(Array.from({ length: n }, (_, i) => i));
+  return {
+    samples: n,
+    streams_found: Object.keys(byType),
+    total: all,
+    splits,
+  };
 }
 
 function loginPage(state: string, error: string) {
