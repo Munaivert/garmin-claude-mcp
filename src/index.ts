@@ -189,6 +189,38 @@ export class MyMCP extends McpAgent {
         return { content: [{ type: "text", text: JSON.stringify(result) }] };
       },
     );
+
+    this.server.tool(
+      "getSportSettings",
+      {
+        sport: z.string().optional().describe("Only settings whose types include this sport, e.g. Run. Default: all"),
+      },
+      async ({ sport }) => {
+        const data = await this.icu(`/athlete/${athlete}/sport-settings`);
+        const list = Array.isArray(data) ? data : [];
+        const picked = sport ? list.filter((s: any) => Array.isArray(s?.types) && s.types.includes(sport)) : list;
+        return { content: [{ type: "text", text: JSON.stringify(picked) }] };
+      },
+    );
+
+    this.server.tool(
+      "updateSportSettings",
+      {
+        settingsId: z.string().describe("The id of the sport settings from getSportSettings (or a type such as Run)"),
+        fields: z
+          .record(z.string(), z.any())
+          .describe("Fields to change, using the exact field names that getSportSettings returns, e.g. {\"lthr\": 168, \"max_hr\": 190}"),
+        recalcHrZones: z.boolean().optional().describe("Recalculate the HR zones from the new threshold. Default false"),
+      },
+      async ({ settingsId, fields, recalcHrZones = false }) => {
+        const id = encodeURIComponent(settingsId);
+        const data = await this.icu(`/athlete/${athlete}/sport-settings/${id}?recalcHrZones=${recalcHrZones}`, {
+          method: "PUT",
+          body: JSON.stringify(fields),
+        });
+        return { content: [{ type: "text", text: JSON.stringify(data) }] };
+      },
+    );
   }
 }
 
