@@ -2,6 +2,7 @@ import { McpAgent } from "agents/mcp";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import OAuthProvider from "@cloudflare/workers-oauth-provider";
+import { assessHeartRateSource, gunzipIfNeeded, readFitDevices, type FitDevice } from "./heartRateSource";
 
 const BASE = "https://intervals.icu/api/v1";
 
@@ -25,6 +26,12 @@ export class MyMCP extends McpAgent {
     } catch {
       return { ok: true, raw: text };
     }
+  }
+
+  private async icuFile(path: string) {
+    const res = await fetch(`${BASE}${path}`, { headers: { Authorization: this.authHeader() } });
+    if (!res.ok) throw new Error(`intervals.icu ${res.status}`);
+    return gunzipIfNeeded(new Uint8Array(await res.arrayBuffer()));
   }
 
   async init() {
@@ -185,6 +192,44 @@ export class MyMCP extends McpAgent {
           min_speed_m_s: minSpeed,
           cadence_note: isRun ? "cadence_spm = steps per minute (both feet)" : "cadence as recorded",
           ...summarizeStreams(byType, Math.max(30, splitSeconds), minSpeed, isRun),
+        };
+        return { content: [{ type: "text", text: JSON.stringify(result) }] };
+      },
+    );
+
+    this.server.tool(
+      "getHeartRateSource",
+      "Tells whether an external heart rate strap was connected during an activity and whether it kept working (yes, partly, no or unknown), with the reasons.",
+      {
+        activityId: z.string().describe("Activity id from getRecentActivities, e.g. i220933162"),
+      },
+      async ({ activityId }) => {
+        const id = encodeURIComponent(activityId);
+        let devices: FitDevice[] | null = null;
+        let fileError: string | null = null;
+        const [activity, streams] = await Promise.all([
+          this.icu(`/activity/${id}`),
+          this.icu(`/activity/${id}/streams?types=time,heartrate,respiration`),
+          this.icuFile(`/activity/${id}/file`)
+            .then((bytes) => {
+              devices = readFitDevices(bytes);
+            })
+            .catch((e) => {
+              fileError = e instanceof Error ? e.message : String(e);
+            }),
+        ]);
+        const byType: Record<string, (number | null)[]> = {};
+        for (const s of Array.isArray(streams) ? streams : []) {
+          if (s && typeof s.type === "string" && Array.isArray(s.data)) byType[s.type] = s.data;
+        }
+        const result = {
+          activity: {
+            id: activity?.id ?? activityId,
+            name: activity?.name ?? null,
+            type: activity?.type ?? null,
+            start: activity?.start_date_local ?? null,
+          },
+          ...assessHeartRateSource({ devices, fileError, streams: byType }),
         };
         return { content: [{ type: "text", text: JSON.stringify(result) }] };
       },
