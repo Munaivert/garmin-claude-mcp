@@ -64,6 +64,8 @@ You will see a password page. Enter your `MCP_PASSWORD`. Once connected on web, 
 | --- | --- |
 | `getRecentActivities` | Recent training history |
 | `getHeartRateSource` | Whether a heart rate strap was connected during an activity, and whether it kept working |
+| `analyzeRun` | Efficiency, decoupling, pace and heart rate of the steady part of a run, each with a reliability rating |
+| `getLoadCheck` | Weekly load, longest-run limit, planned runs and recovery baselines, each with a reliability rating |
 | `getWellness` | Sleep, HRV, resting HR, recovery signals |
 | `listUpcomingEvents` | What is already on the calendar |
 | `createWorkout` | Writes a structured workout, which syncs to Garmin |

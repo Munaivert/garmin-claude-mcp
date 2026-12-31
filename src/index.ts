@@ -3,6 +3,9 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import OAuthProvider from "@cloudflare/workers-oauth-provider";
 import { assessHeartRateSource, gunzipIfNeeded, readFitDevices, type FitDevice } from "./heartRateSource";
+import { addDays, checkLoad } from "./loadCheck";
+import { analyzeRun } from "./runAnalysis";
+import { mean, paceText, round } from "./stats";
 
 const BASE = "https://intervals.icu/api/v1";
 
@@ -32,6 +35,29 @@ export class MyMCP extends McpAgent {
     const res = await fetch(`${BASE}${path}`, { headers: { Authorization: this.authHeader() } });
     if (!res.ok) throw new Error(`intervals.icu ${res.status}`);
     return gunzipIfNeeded(new Uint8Array(await res.arrayBuffer()));
+  }
+
+  /** An activity with its streams, plus the devices listed in the original file. */
+  private async activityWithSource(activityId: string, types: string) {
+    const id = encodeURIComponent(activityId);
+    let devices: FitDevice[] | null = null;
+    let fileError: string | null = null;
+    const [activity, streams] = await Promise.all([
+      this.icu(`/activity/${id}`),
+      this.icu(`/activity/${id}/streams?types=${types}`),
+      this.icuFile(`/activity/${id}/file`)
+        .then((bytes) => {
+          devices = readFitDevices(bytes);
+        })
+        .catch((e) => {
+          fileError = e instanceof Error ? e.message : String(e);
+        }),
+    ]);
+    const byType: Record<string, (number | null)[]> = {};
+    for (const s of Array.isArray(streams) ? streams : []) {
+      if (s && typeof s.type === "string" && Array.isArray(s.data)) byType[s.type] = s.data;
+    }
+    return { activity, byType, devices: devices as FitDevice[] | null, fileError: fileError as string | null };
   }
 
   async init() {
@@ -204,24 +230,7 @@ export class MyMCP extends McpAgent {
         activityId: z.string().describe("Activity id from getRecentActivities, e.g. i220933162"),
       },
       async ({ activityId }) => {
-        const id = encodeURIComponent(activityId);
-        let devices: FitDevice[] | null = null;
-        let fileError: string | null = null;
-        const [activity, streams] = await Promise.all([
-          this.icu(`/activity/${id}`),
-          this.icu(`/activity/${id}/streams?types=time,heartrate,respiration`),
-          this.icuFile(`/activity/${id}/file`)
-            .then((bytes) => {
-              devices = readFitDevices(bytes);
-            })
-            .catch((e) => {
-              fileError = e instanceof Error ? e.message : String(e);
-            }),
-        ]);
-        const byType: Record<string, (number | null)[]> = {};
-        for (const s of Array.isArray(streams) ? streams : []) {
-          if (s && typeof s.type === "string" && Array.isArray(s.data)) byType[s.type] = s.data;
-        }
+        const { activity, byType, devices, fileError } = await this.activityWithSource(activityId, "time,heartrate,respiration");
         const result = {
           activity: {
             id: activity?.id ?? activityId,
@@ -231,6 +240,58 @@ export class MyMCP extends McpAgent {
           },
           ...assessHeartRateSource({ devices, fileError, streams: byType }),
         };
+        return { content: [{ type: "text", text: JSON.stringify(result) }] };
+      },
+    );
+
+    this.server.tool(
+      "analyzeRun",
+      "Efficiency (EF), decoupling, pace and heart rate of the steady part of one run. Every outcome has a reliability (high, medium, low or none) with the reasons; always pass that on together with the number.",
+      {
+        activityId: z.string().describe("Activity id from getRecentActivities, e.g. i220933162"),
+        steadyUntilSeconds: z
+          .number()
+          .optional()
+          .describe("Ignore everything after this second. Default: up to the first clearly faster lap (strides, intervals), or the whole run"),
+        minSpeed: z.number().optional().describe("Leave out samples slower than this speed in m/s (walking). Default 1.85"),
+      },
+      async ({ activityId, steadyUntilSeconds, minSpeed }) => {
+        const [{ activity, byType, devices, fileError }, laps] = await Promise.all([
+          this.activityWithSource(activityId, "time,heartrate,respiration,cadence,distance,velocity_smooth"),
+          this.icu(`/activity/${encodeURIComponent(activityId)}/intervals`),
+        ]);
+        if (!/Run$/.test(String(activity?.type ?? ""))) throw new Error(`Activity ${activityId} is not a run`);
+        const result = analyzeRun({
+          activity,
+          laps: Array.isArray(laps?.icu_intervals) ? laps.icu_intervals : [],
+          streams: byType,
+          source: assessHeartRateSource({ devices, fileError, streams: byType }),
+          minSpeed,
+          steadyUntil: steadyUntilSeconds,
+        });
+        return { content: [{ type: "text", text: JSON.stringify(result) }] };
+      },
+    );
+
+    this.server.tool(
+      "getLoadCheck",
+      "Load per week, the longest run of the past 30 days with the 10% limit, planned runs against that limit, and resting HR, HRV and sleep against measured nights. Every outcome has a reliability (high, medium, low or none) with the reasons; always pass that on together with the number.",
+      {
+        today: z
+          .string()
+          .regex(/^\d{4}-\d{2}-\d{2}$/)
+          .optional()
+          .describe("The athlete's local date, YYYY-MM-DD. Default: today in UTC"),
+      },
+      async ({ today = new Date().toISOString().slice(0, 10) }) => {
+        const oldest = addDays(today, -60);
+        const [activities, wellness, events] = await Promise.all([
+          this.icu(`/athlete/${athlete}/activities?oldest=${oldest}`),
+          this.icu(`/athlete/${athlete}/wellness?oldest=${oldest}`),
+          this.icu(`/athlete/${athlete}/events?oldest=${today}&newest=${addDays(today, 7)}`),
+        ]);
+        const list = (v: unknown) => (Array.isArray(v) ? v : []);
+        const result = checkLoad({ today, activities: list(activities), wellness: list(wellness), events: list(events) });
         return { content: [{ type: "text", text: JSON.stringify(result) }] };
       },
     );
@@ -267,24 +328,6 @@ export class MyMCP extends McpAgent {
       },
     );
   }
-}
-
-function round(v: unknown, digits: number) {
-  if (v == null || v === "" || !isFinite(Number(v))) return null;
-  const f = 10 ** digits;
-  return Math.round(Number(v) * f) / f;
-}
-
-function paceText(speed: unknown) {
-  const v = Number(speed);
-  if (!isFinite(v) || v <= 0) return null;
-  const secs = Math.round(1000 / v);
-  return `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`;
-}
-
-function mean(values: number[]) {
-  const ok = values.filter((v) => v != null && isFinite(v));
-  return ok.length ? ok.reduce((a, b) => a + b, 0) / ok.length : null;
 }
 
 function summarizeStreams(byType: Record<string, number[]>, splitSeconds: number, minSpeed: number, isRun: boolean) {
