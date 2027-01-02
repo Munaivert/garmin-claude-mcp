@@ -8,7 +8,7 @@ Claude reads your recent activities and wellness data, designs a workout, and wr
 
 ## Why it works this way
 
-Garmin's developer API is closed to individuals. Applications are approved for companies, and the program is currently suspended to new applicants. Unofficial libraries that log in with your Garmin password exist, but Garmin has broken them before by changing its auth flow.
+Garmin's developer API for reading and writing workouts is closed to individuals. Since October 2026 there is a read-only Personal API, which this project uses only for daily calories. Applications are approved for companies, and the program is currently suspended to new applicants. Unofficial libraries that log in with your Garmin password exist, but Garmin has broken them before by changing its auth flow.
 
 Intervals.icu has an official Garmin partnership that predates the program closing. It already syncs both directions, including pushing planned workouts to your watch. It also has a documented API with a personal key. So Claude talks to intervals.icu, and intervals.icu talks to Garmin. Your Garmin password never leaves Garmin.
 
@@ -46,6 +46,15 @@ npx wrangler secret put MCP_PASSWORD
 npm run deploy
 ```
 
+### Optional: daily calories from Garmin
+
+Intervals.icu does not receive the calories you burn per day. Garmin's Personal API does have them, read-only and for your own account.
+
+1. Sign in to Garmin Connect on the web, open the [Personal API Key page](https://connect.garmin.com/app/settings/personalApiToken) and create a key. Garmin shows it once.
+2. Store it as a secret: `npx wrangler secret put GARMIN_PERSONAL_API_KEY`, or in the Cloudflare dashboard under your worker > Settings > Variables and Secrets.
+
+The key expires after the period you choose (at most one year). Garmin allows personal, non-commercial use only, and the figures go to Claude when you ask for them. Without a key, every other tool keeps working.
+
 ### Connect it to Claude
 
 In claude.ai, go to Settings > Connectors > Add custom connector and enter your worker URL **with `/mcp` on the end**:
@@ -66,6 +75,7 @@ You will see a password page. Enter your `MCP_PASSWORD`. Once connected on web, 
 | `getHeartRateSource` | Whether a heart rate strap was connected during an activity, and whether it kept working |
 | `analyzeRun` | Efficiency, decoupling, pace and heart rate of the steady part of a run, each with a reliability rating |
 | `getLoadCheck` | Weekly load, longest-run limit, planned runs and recovery baselines, each with a reliability rating |
+| `getDailyCalories` | Calories burned per day (total, resting, active) straight from Garmin, each with a reliability rating. Needs `GARMIN_PERSONAL_API_KEY` |
 | `getWellness` | Sleep, HRV, resting HR, recovery signals |
 | `listUpcomingEvents` | What is already on the calendar |
 | `createWorkout` | Writes a structured workout, which syncs to Garmin |
