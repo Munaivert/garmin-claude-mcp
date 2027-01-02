@@ -3,6 +3,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import OAuthProvider from "@cloudflare/workers-oauth-provider";
 import { assessHeartRateSource, gunzipIfNeeded, readFitDevices, type FitDevice } from "./heartRateSource";
+import { dailyCalories } from "./dailyCalories";
+import { GarminPersonal } from "./garminPersonal";
 import { addDays, checkLoad } from "./loadCheck";
 import { analyzeRun } from "./runAnalysis";
 import { mean, paceText, round } from "./stats";
@@ -11,6 +13,8 @@ const BASE = "https://intervals.icu/api/v1";
 
 export class MyMCP extends McpAgent {
   server = new McpServer({ name: "Intervals.icu", version: "1.0.0" });
+
+  private garmin = new GarminPersonal((this.env as any).GARMIN_PERSONAL_API_KEY);
 
   private authHeader() {
     return `Basic ${btoa(`API_KEY:${this.env.INTERVALS_API_KEY}`)}`;
@@ -292,6 +296,24 @@ export class MyMCP extends McpAgent {
         ]);
         const list = (v: unknown) => (Array.isArray(v) ? v : []);
         const result = checkLoad({ today, activities: list(activities), wellness: list(wellness), events: list(events) });
+        return { content: [{ type: "text", text: JSON.stringify(result) }] };
+      },
+    );
+
+    this.server.tool(
+      "getDailyCalories",
+      "Calories burned per day as Garmin Connect shows them: total, resting and active, plus the average of the complete days. Every outcome has a reliability (high, medium, low or none) with the reasons; always pass that on together with the number.",
+      {
+        days: z.number().int().min(1).max(90).optional().describe("Number of days including today, default 7, at most 90"),
+        today: z
+          .string()
+          .regex(/^\d{4}-\d{2}-\d{2}$/)
+          .optional()
+          .describe("The athlete's local date, YYYY-MM-DD. Default: today in UTC"),
+      },
+      async ({ days = 7, today = new Date().toISOString().slice(0, 10) }) => {
+        const dates = Array.from({ length: days }, (_, i) => addDays(today, i - days + 1));
+        const result = dailyCalories({ today, dates, summaries: await this.garmin.dailySummaries(dates[0], today) });
         return { content: [{ type: "text", text: JSON.stringify(result) }] };
       },
     );
